@@ -92,17 +92,17 @@ void printStatus() {                        // prints readings and the chosen ac
   Serial.print("Action: "); Serial.println(gAction);        // what the robot is doing now
 }
 
-void handleBluetooth() {                    // reads commands from the phone
+void handleBluetooth() {                    // reads commands from the phone or laptop
   if (!bt.available()) return;              // if no character has arrived, do nothing
-  char c = bt.read();                       // read one character from the phone
+  char c = toupper(bt.read());              // read one character and make it uppercase, so w and W both work
   if (c == 'M') manualMode = true;          // 'M' switches to manual mode
-  else if (c == 'A') manualMode = false;    // 'A' switches back to autonomous mode
+  else if (c == 'Q') manualMode = false;    // 'Q' switches back to autonomous mode
   else if (manualMode) {                    // other characters only count in manual mode
-    if (c == 'F') moveForward();            // 'F' = forward
-    else if (c == 'B') moveBackward();      // 'B' = backward
-    else if (c == 'L') turnLeft();          // 'L' = turn left
-    else if (c == 'R') turnRight();         // 'R' = turn right
-    else if (c == 'S') stopMotors();        // 'S' = stop
+    if (c == 'W') moveForward();            // 'W' = forward
+    else if (c == 'S') moveBackward();      // 'S' = backward
+    else if (c == 'A') turnLeft();          // 'A' = turn left
+    else if (c == 'D') turnRight();         // 'D' = turn right
+    else if (c == 'X') stopMotors();        // 'X' = stop
   }
 }
 
