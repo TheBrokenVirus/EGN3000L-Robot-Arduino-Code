@@ -1,0 +1,136 @@
+// Krabby Patty Mobile: object-following robot (Arduino Uno)
+// One front ultrasonic sensor + two front-corner IR sensors + HC-06 Bluetooth + H-bridge motors
+#include <SoftwareSerial.h>                 // library that lets the Bluetooth module use two ordinary pins
+
+const int TRIG_PIN = 12;                    // ultrasonic trigger pin
+const int ECHO_PIN = 13;                    // ultrasonic echo pin
+const int IR_LEFT_PIN = 3;                  // front-left infrared sensor output pin
+const int IR_RIGHT_PIN = 2;                 // front-right infrared sensor output pin
+SoftwareSerial bt(4, 5);                    // HC-06: Arduino RX = pin 4 (HC-06 TXD), Arduino TX = pin 5 (HC-06 RXD)
+
+const bool IR_ACTIVE_LOW = true;            // these IR modules output LOW when they detect something
+const int MIN_VALID_CM = 2;                 // ultrasonic readings under this are treated as bad
+const int MAX_RANGE_CM = 100;               // a reading farther than this means "nothing seen"
+const int FOLLOW_DIST_CM = 15;              // go forward while the target is farther than this, stop once closer
+const bool SEARCH_WHEN_LOST = false;        // true = turn in place when nothing is seen, false = just stop
+
+const int RIGHT_IN1 = 9;                    // right motor: H-bridge IN3
+const int RIGHT_IN2 = 8;                    // right motor: H-bridge IN4
+const int LEFT_IN1 = 11;                    // left motor: H-bridge IN1
+const int LEFT_IN2 = 10;                    // left motor: H-bridge IN2
+
+const bool DEBUG = true;                    // true = print status to the Serial Monitor (9600 baud)
+const unsigned long PRINT_EVERY_MS = 500;   // print one status block every 0.5 seconds
+
+bool manualMode = false;                    // false = autonomous mode, true = Bluetooth manual mode
+const int NO_ECHO = MAX_RANGE_CM + 1;       // reading value that means "nothing detected"
+const int BAD = -1;                         // reading value that means "bad reading (under 2 cm)"
+
+int gDist = NO_ECHO;                        // latest ultrasonic distance (cm)
+bool gIrLeft = false, gIrRight = false;     // latest left and right IR results (true = detects something)
+const char* gAction = "STOP";               // name of the latest action, used for printing
+const char* gReason = "";                   // reason for the latest decision, used for printing
+unsigned long lastPrintMs = 0;              // time of the last printout
+
+void setup() {                              // runs once when the Arduino powers on
+  Serial.begin(9600);                       // start the USB serial connection for the Serial Monitor
+  pinMode(RIGHT_IN1, OUTPUT);               // motor control pins send signals out, so they are outputs
+  pinMode(RIGHT_IN2, OUTPUT);               // right motor second pin
+  pinMode(LEFT_IN1, OUTPUT);                // left motor first pin
+  pinMode(LEFT_IN2, OUTPUT);                // left motor second pin
+  bt.begin(9600);                           // start the Bluetooth connection (HC-06 default speed)
+  pinMode(TRIG_PIN, OUTPUT);                // trigger pin sends the pulse, so it is an output
+  pinMode(ECHO_PIN, INPUT);                 // echo pin receives the pulse, so it is an input
+  pinMode(IR_LEFT_PIN, INPUT);              // left IR sensor sends its result in, so it is an input
+  pinMode(IR_RIGHT_PIN, INPUT);             // right IR sensor is also an input
+  Serial.println("Robot ready.");           // confirm that the program started
+}
+
+int readDistanceCm() {                      // measures the ultrasonic distance in cm
+  digitalWrite(TRIG_PIN, LOW);              // start with the trigger pin LOW
+  delayMicroseconds(2);                     // short pause so the signal settles
+  digitalWrite(TRIG_PIN, HIGH);             // begin the 10-microsecond trigger pulse
+  delayMicroseconds(10);                    // keep it HIGH for 10 microseconds
+  digitalWrite(TRIG_PIN, LOW);              // end the pulse, the sensor sends its ultrasonic burst
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);        // time the echo pin stays HIGH (microseconds, 30 ms timeout)
+  if (duration == 0) return NO_ECHO;        // no echo came back, so nothing is detected
+  int distance = duration * 0.034 / 2;      // sound travels 0.034 cm per microsecond, divide by 2 for the round trip
+  if (distance < MIN_VALID_CM) return BAD;  // closer than the sensor can measure, so ignore the reading
+  return (distance > MAX_RANGE_CM) ? NO_ECHO : distance; // beyond the range counts as nothing detected
+}
+
+bool irDetects(int pin) {                   // true if the IR sensor on this pin sees something
+  bool level = (digitalRead(pin) == HIGH);  // read the sensor output pin
+  return IR_ACTIVE_LOW ? !level : level;    // LOW means "detects" for these modules, so flip the reading
+}
+
+void driveRight(int a, int b) { digitalWrite(RIGHT_IN1, a); digitalWrite(RIGHT_IN2, b); }  // set the two right-motor pins
+void driveLeft(int a, int b)  { digitalWrite(LEFT_IN1, a);  digitalWrite(LEFT_IN2, b); }   // set the two left-motor pins
+// For each motor: (HIGH, LOW) = forward, (LOW, HIGH) = backward, (LOW, LOW) = stop
+
+void moveForward()  { gAction = "FORWARD";    driveRight(HIGH, LOW); driveLeft(HIGH, LOW); }   // both wheels forward
+void moveBackward() { gAction = "BACKWARD";   driveRight(LOW, HIGH); driveLeft(LOW, HIGH); }   // both wheels backward
+void turnLeft()     { gAction = "TURN LEFT";  driveRight(HIGH, LOW); driveLeft(LOW, HIGH); }   // right wheel forward, left wheel backward: pivots left
+void turnRight()    { gAction = "TURN RIGHT"; driveRight(LOW, HIGH); driveLeft(HIGH, LOW); }   // left wheel forward, right wheel backward: pivots right
+void stopMotors()   { gAction = "STOP";       driveRight(LOW, LOW);  driveLeft(LOW, LOW); }    // both wheels off
+
+void printStatus() {                        // prints readings and the chosen action to the Serial Monitor
+  if (!DEBUG) return;                       // do nothing if debugging is turned off
+  if (millis() - lastPrintMs < PRINT_EVERY_MS) return;   // only print every 0.5 seconds so it is readable
+  lastPrintMs = millis();                   // remember when we last printed
+  Serial.println("------------------------------");      // divider line between printouts
+  Serial.print("Mode: "); Serial.println(manualMode ? "MANUAL (Bluetooth)" : "AUTO (following)");  // current mode
+  if (!manualMode) {                        // sensor readings only matter in autonomous mode
+    Serial.print("FRONT ultrasonic (trig 12, echo 13): ");   // label for the ultrasonic reading
+    if (gDist == BAD) Serial.println("BAD reading (under 2 cm)");   // reading was too close to be valid
+    else if (gDist == NO_ECHO) Serial.println("nothing detected");  // nothing within range
+    else { Serial.print(gDist); Serial.println(" cm"); }            // a valid distance in cm
+    Serial.print("LEFT  IR (pin 3): "); Serial.println(gIrLeft ? "DETECTS" : "clear");    // left IR result
+    Serial.print("RIGHT IR (pin 2): "); Serial.println(gIrRight ? "DETECTS" : "clear");   // right IR result
+    Serial.print("Reason: "); Serial.println(gReason);      // why the robot made this decision
+  }
+  Serial.print("Action: "); Serial.println(gAction);        // what the robot is doing now
+}
+
+void handleBluetooth() {                    // reads commands from the phone
+  if (!bt.available()) return;              // if no character has arrived, do nothing
+  char c = bt.read();                       // read one character from the phone
+  if (c == 'M') manualMode = true;          // 'M' switches to manual mode
+  else if (c == 'A') manualMode = false;    // 'A' switches back to autonomous mode
+  else if (manualMode) {                    // other characters only count in manual mode
+    if (c == 'F') moveForward();            // 'F' = forward
+    else if (c == 'B') moveBackward();      // 'B' = backward
+    else if (c == 'L') turnLeft();          // 'L' = turn left
+    else if (c == 'R') turnRight();         // 'R' = turn right
+    else if (c == 'S') stopMotors();        // 'S' = stop
+  }
+}
+
+void followTarget() {                       // autonomous following
+  gDist = readDistanceCm();                 // distance straight ahead from the ultrasonic sensor
+  gIrLeft = irDetects(IR_LEFT_PIN);         // does the front-left IR sensor see something?
+  gIrRight = irDetects(IR_RIGHT_PIN);       // does the front-right IR sensor see something?
+  bool ultrasonicSees = (gDist != NO_ECHO && gDist != BAD);   // true if the ultrasonic reading is valid and in range
+
+  if (gIrLeft && gIrRight) {                // both IR sensors see something: it is very close in front
+    gReason = "both IR detect (very close ahead)"; stopMotors();   // stop
+  }
+  else if (gIrLeft) { gReason = "left IR detects (IR has priority)"; turnLeft(); }       // IR has priority: turn toward the left
+  else if (gIrRight) { gReason = "right IR detects (IR has priority)"; turnRight(); }    // IR has priority: turn toward the right
+  else if (ultrasonicSees) {                // no IR detection, so use the ultrasonic sensor
+    if (gDist > FOLLOW_DIST_CM) { gReason = "ultrasonic sees target ahead"; moveForward(); }   // target is ahead and far: drive forward
+    else { gReason = "target ahead and close enough"; stopMotors(); }                          // target is within 15 cm: stop
+  }
+  else {                                    // nothing detected anywhere
+    gReason = "nothing detected";           // record the reason for printing
+    if (SEARCH_WHEN_LOST) turnRight();      // optional: turn in place to look for the target
+    else stopMotors();                      // default: stop
+  }
+}
+
+void loop() {                               // runs over and over
+  handleBluetooth();                        // check for a command from the phone
+  if (!manualMode) followTarget();          // in autonomous mode, run the following logic
+  printStatus();                            // print readings and the action to the Serial Monitor
+  delay(100);                               // wait 0.1 s, so about 10 updates per second
+}
